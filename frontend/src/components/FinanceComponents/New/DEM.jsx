@@ -1,9 +1,9 @@
 import { API_BASE_URL } from '../../../config/api.js';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import ExcelJS from 'exceljs';
 import CreatableSelect from 'react-select/creatable';
-import { Download, History, Pencil, Save, X } from 'lucide-react';
+import { Download, History, Loader2, Pencil, Save, Upload, X } from 'lucide-react';
 import { toast } from 'react-toastify';
 import RegisterViewSwitch from './RegisterViewSwitch';
 import RegisterDashboardPage from './RegisterDashboardPage';
@@ -47,6 +47,10 @@ const DEM = () => {
   const [historyRecords, setHistoryRecords] = useState([]);
   const [now, setNow] = useState(Date.now());
   const [entriesLoadedAt, setEntriesLoadedAt] = useState(Date.now());
+  const [importing, setImporting] = useState(false);
+  const [importMessage, setImportMessage] = useState('');
+  const [importError, setImportError] = useState('');
+  const importFileRef = useRef(null);
 
   const loadData = async () => {
     try {
@@ -189,6 +193,154 @@ const DEM = () => {
     URL.revokeObjectURL(url);
   };
 
+  const downloadImportTemplate = async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('DEM');
+    sheet.columns = [
+      { header: 'date', key: 'date', width: 14 },
+      { header: 'DESCRIPTION', key: 'description', width: 32 },
+      { header: 'Contra Entry', key: 'contra', width: 14 },
+      { header: 'Receipt Amount', key: 'receipt', width: 18 },
+      { header: 'Receipt ACC Details', key: 'receiptAccount', width: 24 },
+      { header: 'Debits Amount', key: 'debit', width: 18 },
+      { header: 'Paid From Account', key: 'paidFrom', width: 24 },
+      { header: 'Paid To Account', key: 'paidTo', width: 24 },
+      { header: 'Expence Month', key: 'month', width: 16 },
+      { header: 'Cost Centre', key: 'center', width: 24 },
+      { header: 'Cost Category', key: 'category', width: 24 },
+      { header: 'EXPENSE CLASSIFICATION', key: 'classification', width: 28 },
+      { header: 'EXPENSE GROUPING', key: 'grouping', width: 26 }
+    ];
+    sheet.addRow({
+      date: new Date().toISOString().slice(0, 10),
+      description: 'Example transaction',
+      contra: 'no',
+      receipt: 1000,
+      receiptAccount: banks[0]?.bank_name || '',
+      debit: '',
+      paidFrom: '',
+      paidTo: '',
+      month: new Date().toISOString().slice(0, 7),
+      center: '',
+      category: '',
+      classification: '',
+      grouping: ''
+    });
+    sheet.getRow(1).font = { bold: true };
+    sheet.getRow(2).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    const buffer = await workbook.xlsx.writeBuffer();
+    const url = URL.createObjectURL(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'DEM_Import_Template.xlsx';
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const getImportCellValue = (cell) => {
+    if (cell.value instanceof Date) return cell.value.toISOString().slice(0, 10);
+    if (typeof cell.value === 'number' && typeof cell.numFmt === 'string' && /(?:y|m|d)/i.test(cell.numFmt)) {
+      const date = new Date((cell.value - 25569) * 86400 * 1000);
+      if (!Number.isNaN(date.getTime())) return date.toISOString().slice(0, 10);
+    }
+    if (cell.value && typeof cell.value === 'object') {
+      if (Array.isArray(cell.value.richText)) return cell.value.richText.map(part => part.text).join('').trim();
+      return String(cell.value.text || '').trim();
+    }
+    return cell.value === null || cell.value === undefined ? '' : String(cell.value).trim();
+  };
+
+  const handleImportExcel = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    event.target.value = '';
+    setImportMessage('');
+    setImportError('');
+    if (!file.name.toLowerCase().endsWith('.xlsx')) {
+      const message = 'Choose an .xlsx Excel file';
+      setImportError(message);
+      toast.error(message);
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      const message = 'Maximum file size is 10 MB';
+      setImportError(message);
+      toast.error(message);
+      return;
+    }
+
+    setImporting(true);
+    try {
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(await file.arrayBuffer());
+      const sheet = workbook.getWorksheet('DEM')
+        || workbook.worksheets.find(worksheet => String(worksheet.name).trim().toLowerCase() === 'dem')
+        || workbook.worksheets[0];
+      if (!sheet) throw new Error('The workbook does not contain a worksheet');
+
+      const headers = new Map();
+      sheet.getRow(1).eachCell((cell, columnNumber) => {
+        headers.set(String(cell.text || '').trim().toLowerCase(), columnNumber);
+      });
+      const requiredHeaders = ['date', 'contra entry', 'receipt amount', 'debits amount'];
+      const missingHeaders = requiredHeaders.filter(header => !headers.has(header));
+      if (missingHeaders.length) throw new Error(`Missing template columns: ${missingHeaders.join(', ')}`);
+
+      const entriesToImport = [];
+      sheet.eachRow((row, rowNumber) => {
+        if (rowNumber === 1) return;
+        const value = header => {
+          const columnNumber = headers.get(header.toLowerCase());
+          return columnNumber ? getImportCellValue(row.getCell(columnNumber)) : '';
+        };
+        const rowHasData = ['date', 'description', 'contra entry', 'receipt amount', 'receipt acc details', 'debits amount', 'paid from account', 'paid to account', 'expence month', 'cost centre', 'cost category', 'expense classification', 'expense grouping']
+          .some(header => value(header) !== '');
+        if (!rowHasData) return;
+        entriesToImport.push({
+          _spreadsheet_row: rowNumber,
+          entry_date: value('date'),
+          description: value('description'),
+          contra_entry: String(value('contra entry') || 'no').trim().toLowerCase(),
+          receipt_amount: value('receipt amount'),
+          receipt_account: value('receipt acc details'),
+          debit_amount: value('debits amount'),
+          paid_from_account: value('paid from account'),
+          paid_to_account: value('paid to account'),
+          expense_month: value('expence month'),
+          cost_center: value('cost centre'),
+          cost_category: value('cost category'),
+          expense_classification: value('expense classification'),
+          expense_grouping: value('expense grouping')
+        });
+      });
+
+      if (!entriesToImport.length) throw new Error('Enter at least one DEM record in the Excel sheet');
+      if (entriesToImport.length > 500) throw new Error('A maximum of 500 DEM records can be imported at once');
+
+      const response = await axios.post(`${API_BASE_URL}/finance/dem/entries/import`, {
+        entries: entriesToImport,
+        created_by: user.id || user.user_id || null
+      });
+      await loadData();
+      const message = response.data.message || `${entriesToImport.length} DEM record(s) imported`;
+      setImportMessage(message);
+      toast.success(message);
+    } catch (error) {
+      const rowErrors = error.response?.data?.errors;
+      if (Array.isArray(rowErrors) && rowErrors.length) {
+        const message = rowErrors.slice(0, 5).map(item => `Row ${item.row}: ${item.errors.join('; ')}`).join(' | ');
+        setImportError(message);
+        toast.error(message);
+      } else {
+        const message = error.response?.data?.message || error.message || 'Could not import the DEM Excel file';
+        setImportError(message);
+        toast.error(message);
+      }
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const inputClass = 'w-full min-w-[110px] rounded border border-gray-300 bg-white px-2 py-1.5 text-sm';
   const updateRow = (setRow, key, value) => setRow(current => ({ ...current, [key]: value }));
   const formatAmount = value => Number(value || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 });
@@ -265,9 +417,23 @@ const DEM = () => {
           <div><h1 className="text-2xl font-semibold text-gray-900">DEM</h1><p className="mt-1 text-sm text-gray-600">Daily entry and bank movement register</p></div>
           <div className="flex items-center gap-3">
             <RegisterViewSwitch value={viewMode} onChange={setViewMode} />
-            {viewMode === 'table' && <><div className="border-r border-gray-300 pr-4 text-right"><div className="text-xs uppercase text-gray-500">Available Balance</div><div className="text-lg font-semibold">₹{availableBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div></div><button type="button" onClick={exportExcel} className="inline-flex items-center gap-2 rounded border border-gray-300 bg-white px-3 py-2 text-sm hover:bg-gray-100"><Download size={16} /> Export Excel</button></>}
+            {viewMode === 'table' && <>
+              <div className="border-r border-gray-300 pr-4 text-right"><div className="text-xs uppercase text-gray-500">Available Balance</div><div className="text-lg font-semibold">₹{availableBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div></div>
+              <button type="button" onClick={downloadImportTemplate} className="inline-flex items-center gap-2 rounded border border-gray-300 bg-white px-3 py-2 text-sm hover:bg-gray-100"><Download size={16} /> Import Template</button>
+              <input ref={importFileRef} type="file" accept=".xlsx" className="hidden" onChange={handleImportExcel} />
+              <button type="button" disabled={importing} onClick={() => importFileRef.current?.click()} className="inline-flex items-center gap-2 rounded bg-teal-700 px-3 py-2 text-sm text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60">
+                {importing ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />} {importing ? 'Importing...' : 'Import Excel'}
+              </button>
+              <button type="button" onClick={exportExcel} className="inline-flex items-center gap-2 rounded border border-gray-300 bg-white px-3 py-2 text-sm hover:bg-gray-100"><Download size={16} /> Export Excel</button>
+            </>}
           </div>
         </header>
+
+        {(importMessage || importError) && (
+          <div className={`rounded border px-4 py-3 text-sm ${importError ? 'border-red-300 bg-red-50 text-red-800' : 'border-emerald-300 bg-emerald-50 text-emerald-800'}`}>
+            {importError || importMessage}
+          </div>
+        )}
 
         {viewMode === 'dashboard' ? <RegisterDashboardPage dashboard="dem" embedded /> : <>
         <section className="overflow-x-auto">

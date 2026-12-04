@@ -7910,6 +7910,214 @@ exports.getDemEntries = async (req, res) => {
   }
 };
 
+exports.importDemEntries = async (req, res) => {
+  const { entries, created_by } = req.body || {};
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return res.status(400).json({ status: 'error', message: 'Enter at least one DEM record' });
+  }
+  if (entries.length > 500) {
+    return res.status(400).json({ status: 'error', message: 'A maximum of 500 DEM records can be imported at once' });
+  }
+
+  const normalizeDate = value => {
+    const text = String(value || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+    const match = text.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+    if (match) {
+      const day = Number(match[1]);
+      const month = Number(match[2]);
+      const year = Number(match[3]);
+      const date = new Date(year, month - 1, day);
+      if (date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day) {
+        return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      }
+    }
+    return null;
+  };
+  const normalizeAmount = value => {
+    if (value === null || value === undefined || value === '') return 0;
+    const amount = Number(String(value).replace(/,/g, '').replace(/₹/g, '').trim());
+    return Number.isFinite(amount) ? amount : NaN;
+  };
+  const errors = [];
+  const normalized = [];
+
+  entries.forEach((entry, index) => {
+    const row = Number(entry._spreadsheet_row) || index + 2;
+    const rowErrors = [];
+    const entryDate = normalizeDate(entry.entry_date);
+    const contraEntry = String(entry.contra_entry || 'no').trim().toLowerCase();
+    const receipt = normalizeAmount(entry.receipt_amount);
+    const debit = normalizeAmount(entry.debit_amount);
+    const expenseMonth = String(entry.expense_month || '').trim();
+
+    if (!entryDate) rowErrors.push('A valid date is required');
+    if (!['yes', 'no'].includes(contraEntry)) rowErrors.push('Contra Entry must be Yes or No');
+    if (!Number.isFinite(receipt) || receipt < 0) rowErrors.push('Receipt Amount must be zero or greater');
+    if (!Number.isFinite(debit) || debit < 0) rowErrors.push('Debits Amount must be zero or greater');
+    if (receipt + debit <= 0) rowErrors.push('Enter a Receipt Amount or Debits Amount');
+    if (expenseMonth && !/^\d{4}-\d{2}$/.test(expenseMonth)) rowErrors.push('Expence Month must use YYYY-MM format');
+    if (rowErrors.length) {
+      errors.push({ row, errors: rowErrors });
+      return;
+    }
+
+    normalized.push({
+      row,
+      entry_date: entryDate,
+      description: String(entry.description || '').trim() || null,
+      contra_entry: contraEntry,
+      receipt_amount: receipt,
+      receipt_account: String(entry.receipt_account || '').trim(),
+      debit_amount: debit,
+      paid_from_account: String(entry.paid_from_account || '').trim(),
+      paid_to_account: String(entry.paid_to_account || '').trim(),
+      expense_month: expenseMonth || null,
+      cost_center: String(entry.cost_center || '').trim(),
+      cost_category: String(entry.cost_category || '').trim(),
+      expense_classification: String(entry.expense_classification || '').trim(),
+      expense_grouping: String(entry.expense_grouping || '').trim()
+    });
+  });
+
+  if (errors.length) {
+    return res.status(400).json({ status: 'error', message: 'Fix the highlighted Excel rows', errors });
+  }
+
+  let connection;
+  try {
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+
+    for (const entry of normalized) {
+      const rowErrors = [];
+
+      const findNamedId = async (table, nameColumn, name, filterSql = '') => {
+        if (!name) return null;
+        const [rows] = await connection.query(
+          `SELECT id FROM ${table} WHERE ${nameColumn} = ? ${filterSql} LIMIT 1`,
+          [name]
+        );
+        return rows[0]?.id || null;
+      };
+
+      let receiptBankId = null;
+      let paidFromBankId = null;
+      let paidToBankId = null;
+      if (entry.receipt_amount > 0) {
+        receiptBankId = await findNamedId('finance_bank_master', 'bank_name', entry.receipt_account);
+        if (!receiptBankId) rowErrors.push(entry.receipt_account ? `Receipt account "${entry.receipt_account}" was not found` : 'Receipt ACC Details is required');
+      }
+      if (entry.debit_amount > 0) {
+        paidFromBankId = await findNamedId('finance_bank_master', 'bank_name', entry.paid_from_account);
+        if (!paidFromBankId) rowErrors.push(entry.paid_from_account ? `Paid From account "${entry.paid_from_account}" was not found` : 'Paid From Account is required');
+      }
+      if (entry.contra_entry === 'yes') {
+        paidToBankId = await findNamedId('finance_bank_master', 'bank_name', entry.paid_to_account);
+        if (!paidToBankId) rowErrors.push(entry.paid_to_account ? `Paid To account "${entry.paid_to_account}" was not found` : 'Paid To Account is required');
+      }
+
+      let costCenterId = null;
+      if (entry.cost_center) {
+        costCenterId = await findNamedId('finance_cost_center', 'cost_center_name', entry.cost_center);
+        if (!costCenterId) {
+          const [result] = await connection.query(
+            'INSERT INTO finance_cost_center (cost_center_name) VALUES (?)',
+            [entry.cost_center]
+          );
+          costCenterId = result.insertId;
+        }
+      }
+
+      let costCategoryId = null;
+      if (entry.cost_category) {
+        costCategoryId = await findNamedId('finance_cost_category', 'category_name', entry.cost_category);
+        if (!costCategoryId) {
+          const [result] = await connection.query(
+            'INSERT INTO finance_cost_category (category_name) VALUES (?)',
+            [entry.cost_category]
+          );
+          costCategoryId = result.insertId;
+        }
+      }
+
+      const resolveDemMaster = async (type, name) => {
+        if (!name) return null;
+        const [existing] = await connection.query(
+          'SELECT id FROM finance_dem_master WHERE master_type = ? AND master_value = ? LIMIT 1',
+          [type, name]
+        );
+        if (existing[0]) return existing[0].id;
+        const [result] = await connection.query(
+          'INSERT INTO finance_dem_master (master_type, master_value, created_by) VALUES (?, ?, ?)',
+          [type, name, Number(created_by) || null]
+        );
+        return result.insertId;
+      };
+
+      let classificationId = null;
+      let groupingId = null;
+      if (entry.expense_classification) classificationId = await resolveDemMaster('expense_classification', entry.expense_classification);
+      if (entry.expense_grouping) groupingId = await resolveDemMaster('expense_grouping', entry.expense_grouping);
+
+      entry._ids = { receiptBankId, paidFromBankId, paidToBankId, costCenterId, costCategoryId, classificationId, groupingId };
+      if (rowErrors.length) errors.push({ row: entry.row, errors: rowErrors });
+    }
+
+    if (errors.length) {
+      await connection.rollback();
+      return res.status(400).json({ status: 'error', message: 'Fix the highlighted Excel rows', errors });
+    }
+
+    let importedCount = 0;
+    for (const entry of normalized) {
+      const ids = entry._ids;
+      const changes = new Map();
+      const add = (bankId, amount) => {
+        if (bankId) changes.set(bankId, (changes.get(bankId) || 0) + amount);
+      };
+      if (entry.receipt_amount > 0) add(ids.receiptBankId, entry.receipt_amount);
+      if (entry.debit_amount > 0) add(ids.paidFromBankId, -entry.debit_amount);
+      if (entry.contra_entry === 'yes' && entry.debit_amount > 0) add(ids.paidToBankId, entry.debit_amount);
+
+      for (const [bankId, delta] of changes) {
+        await connection.query(
+          'UPDATE finance_bank_master SET available_balance = COALESCE(available_balance, 0) + ? WHERE id = ?',
+          [delta, bankId]
+        );
+      }
+      const [[totalBalance]] = await connection.query('SELECT COALESCE(SUM(available_balance), 0) AS total FROM finance_bank_master');
+      await connection.query(`
+        INSERT INTO finance_dem_entry (
+          entry_date, description, contra_entry, receipt_amount, receipt_bank_id,
+          debit_amount, paid_from_bank_id, paid_to_bank_id, expense_month,
+          cost_center_id, cost_category_id, expense_classification_id, expense_grouping_id,
+          available_balance, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [
+        entry.entry_date, entry.description, entry.contra_entry, entry.receipt_amount, ids.receiptBankId,
+        entry.debit_amount, ids.paidFromBankId, ids.paidToBankId, entry.expense_month,
+        ids.costCenterId, ids.costCategoryId, ids.classificationId, ids.groupingId,
+        totalBalance.total, Number(created_by) || null
+      ]);
+      importedCount += 1;
+    }
+
+    await connection.commit();
+    res.status(201).json({
+      status: 'success',
+      message: `${importedCount} DEM record(s) imported successfully`,
+      data: { imported_count: importedCount }
+    });
+  } catch (error) {
+    if (connection) await connection.rollback();
+    console.error('Error importing DEM entries:', error);
+    res.status(500).json({ status: 'error', message: 'Failed to import DEM records' });
+  } finally {
+    if (connection) connection.release();
+  }
+};
+
 exports.createDemEntry = async (req, res) => {
   const {
     entry_date, description, contra_entry = 'no', receipt_amount = 0, receipt_bank_id,

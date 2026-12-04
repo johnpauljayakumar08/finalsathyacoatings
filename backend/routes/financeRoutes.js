@@ -171,6 +171,7 @@ router.get("/dem/masters", financeController.getDemMasters);
 router.post("/dem/masters", financeController.createDemMaster);
 router.get("/dem/entries", financeController.getDemEntries);
 router.post("/dem/entries", financeController.createDemEntry);
+router.post("/dem/entries/import", financeController.importDemEntries);
 router.put(
   "/dem/entries/:id",
   purchaseRegisterAuth.authenticate,
